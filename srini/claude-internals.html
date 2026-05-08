@@ -1,0 +1,1053 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Claude CLI — Internals Visualizer</title>
+<style>
+  :root {
+    --bg:       #0d1117;
+    --surface:  #161b22;
+    --border:   #30363d;
+    --amber:    #e8a838;
+    --blue:     #58a6ff;
+    --green:    #3fb950;
+    --red:      #f85149;
+    --purple:   #bc8cff;
+    --cyan:     #39c5cf;
+    --muted:    #8b949e;
+    --text:     #e6edf3;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: 'Segoe UI', system-ui, sans-serif;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* ── Header ─────────────────────────────────────────── */
+  header {
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    padding: 0.75rem 1.5rem;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+  }
+  header h1 { font-size: 1rem; color: var(--amber); letter-spacing: 0.5px; }
+  header .subtitle { font-size: 0.78rem; color: var(--muted); }
+
+  /* ── Step Dots ───────────────────────────────────────── */
+  .step-nav {
+    display: flex;
+    gap: 0.4rem;
+    align-items: center;
+  }
+  .dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: var(--border);
+    cursor: pointer;
+    transition: background 0.2s, transform 0.2s;
+  }
+  .dot.active { background: var(--amber); transform: scale(1.4); }
+  .dot.visited { background: var(--muted); }
+
+  /* ── Main Layout ─────────────────────────────────────── */
+  .stage {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 1fr 1.2fr;
+    gap: 1px;
+    background: var(--border);
+    overflow: hidden;
+  }
+
+  .panel {
+    background: var(--bg);
+    padding: 1.5rem;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ── Left Panel: explanation ──────────────────────────── */
+  .step-number {
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 1.5px;
+    color: var(--amber);
+    text-transform: uppercase;
+    margin-bottom: 0.4rem;
+  }
+  .step-title {
+    font-size: 1.4rem;
+    font-weight: 700;
+    color: var(--text);
+    margin-bottom: 0.75rem;
+    line-height: 1.3;
+  }
+  .step-body {
+    font-size: 0.88rem;
+    color: var(--muted);
+    line-height: 1.7;
+  }
+  .step-body strong { color: var(--text); }
+  .step-body .tag {
+    display: inline-block;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    font-family: 'Cascadia Code', 'Fira Code', monospace;
+    font-size: 0.78rem;
+    padding: 0.1rem 0.4rem;
+    color: var(--amber);
+  }
+  .step-body ul { padding-left: 1.2rem; margin: 0.5rem 0; }
+  .step-body li { margin: 0.3rem 0; }
+  .callout {
+    background: var(--surface);
+    border-left: 3px solid var(--amber);
+    border-radius: 4px;
+    font-size: 0.82rem;
+    margin-top: 1rem;
+    padding: 0.65rem 0.9rem;
+    color: var(--text);
+  }
+
+  /* ── Right Panel: code / diagram ─────────────────────── */
+  .viz { flex: 1; display: flex; flex-direction: column; gap: 0.75rem; }
+
+  .code-box {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .code-box-header {
+    background: #1c2128;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.4rem 0.75rem;
+  }
+  .code-box-header .lang {
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+  .code-box-header .dot-row { display: flex; gap: 4px; margin-left: auto; }
+  .code-box-header .dot-row span {
+    width: 8px; height: 8px; border-radius: 50%;
+  }
+  .code-box pre {
+    font-family: 'Cascadia Code', 'Fira Code', 'Courier New', monospace;
+    font-size: 0.78rem;
+    line-height: 1.6;
+    overflow-x: auto;
+    padding: 0.9rem 1rem;
+    white-space: pre;
+  }
+
+  /* Syntax colors */
+  .k  { color: var(--purple); }  /* keyword */
+  .s  { color: var(--green);  }  /* string  */
+  .n  { color: var(--blue);   }  /* number  */
+  .c  { color: var(--muted);  }  /* comment */
+  .t  { color: var(--amber);  }  /* type/key */
+  .v  { color: var(--cyan);   }  /* value   */
+  .e  { color: var(--red);    }  /* error   */
+  .g  { color: var(--green);  }  /* success */
+
+  /* ── Flow Diagram ────────────────────────────────────── */
+  .flow {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    font-size: 0.82rem;
+    font-family: 'Cascadia Code', monospace;
+  }
+  .flow-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.45rem 0.75rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    transition: border-color 0.3s, background 0.3s;
+  }
+  .flow-row.hi { border-color: var(--amber); background: #1a1600; }
+  .flow-row .arrow { color: var(--amber); }
+  .flow-row .label { color: var(--text); }
+  .flow-row .detail { color: var(--muted); margin-left: auto; font-size: 0.72rem; }
+
+  /* ── Context Window Diagram ──────────────────────────── */
+  .ctx-window {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .ctx-header {
+    background: #1c2128;
+    border-bottom: 1px solid var(--border);
+    font-size: 0.7rem;
+    font-weight: 600;
+    color: var(--muted);
+    letter-spacing: 0.5px;
+    padding: 0.4rem 0.75rem;
+    text-transform: uppercase;
+  }
+  .ctx-body { padding: 0.75rem; display: flex; flex-direction: column; gap: 0.4rem; }
+  .ctx-block {
+    border-radius: 5px;
+    font-size: 0.75rem;
+    font-family: 'Cascadia Code', monospace;
+    padding: 0.45rem 0.65rem;
+    line-height: 1.5;
+  }
+  .ctx-system  { background: #1a1200; border-left: 3px solid var(--amber); }
+  .ctx-user    { background: #001a2e; border-left: 3px solid var(--blue); }
+  .ctx-asst    { background: #0d1a00; border-left: 3px solid var(--green); }
+  .ctx-tool    { background: #1a001a; border-left: 3px solid var(--purple); }
+  .ctx-label   { font-size: 0.65rem; font-weight: 700; letter-spacing: 0.5px; opacity: 0.7; margin-bottom: 0.15rem; }
+  .ctx-content { color: var(--text); }
+  .ctx-tokens  { color: var(--muted); font-size: 0.65rem; margin-top: 0.15rem; }
+  .ctx-bar {
+    background: var(--border);
+    border-radius: 4px;
+    height: 6px;
+    margin-top: 0.75rem;
+    overflow: hidden;
+  }
+  .ctx-fill {
+    height: 100%;
+    border-radius: 4px;
+    background: linear-gradient(90deg, var(--green), var(--amber), var(--red));
+    transition: width 0.5s ease;
+  }
+  .ctx-stats {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.7rem;
+    color: var(--muted);
+    margin-top: 0.35rem;
+  }
+
+  /* ── Navigation Footer ───────────────────────────────── */
+  footer {
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.6rem 1.5rem;
+    flex-shrink: 0;
+  }
+  footer .step-label { font-size: 0.8rem; color: var(--muted); min-width: 120px; }
+  footer .nav-btns { display: flex; gap: 0.5rem; }
+  footer button {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    color: var(--text);
+    cursor: pointer;
+    font-size: 0.9rem;
+    padding: 0.4rem 1rem;
+    transition: border-color 0.2s, color 0.2s, background 0.2s;
+  }
+  footer button:hover:not(:disabled) {
+    border-color: var(--amber);
+    color: var(--amber);
+  }
+  footer button:disabled { opacity: 0.3; cursor: default; }
+  footer button.primary {
+    background: var(--amber);
+    border-color: var(--amber);
+    color: #0d1117;
+    font-weight: 600;
+  }
+  footer button.primary:hover { opacity: 0.85; }
+
+  /* ── Animations ──────────────────────────────────────── */
+  @keyframes fadeIn {
+    from { opacity: 0; transform: translateY(8px); }
+    to   { opacity: 1; transform: translateY(0); }
+  }
+  .fade-in { animation: fadeIn 0.3s ease forwards; }
+
+  @keyframes pulse {
+    0%, 100% { opacity: 1; }
+    50% { opacity: 0.4; }
+  }
+  .pulse { animation: pulse 1.5s ease infinite; }
+</style>
+</head>
+<body>
+
+<header>
+  <div>
+    <div class="step-number" id="hdr-step">Step 1 of 12</div>
+    <h1 id="hdr-title">Loading…</h1>
+  </div>
+  <div class="step-nav" id="step-dots"></div>
+</header>
+
+<div class="stage">
+  <div class="panel" id="left-panel"></div>
+  <div class="panel" id="right-panel"></div>
+</div>
+
+<footer>
+  <div class="step-label" id="footer-label"></div>
+  <div class="nav-btns">
+    <button id="btn-prev">← Back</button>
+    <button id="btn-next" class="primary">Next →</button>
+  </div>
+</footer>
+
+<script>
+/* ═══════════════════════════════════════════════════════════════════════════
+   STEP DATA
+   Each step: { title, body (HTML), viz (HTML) }
+═══════════════════════════════════════════════════════════════════════════ */
+const STEPS = [
+
+/* ─── 1: claude starts ──────────────────────────────────────────────────── */
+{
+  title: "The <code>claude</code> Command Starts",
+  body: `
+<p>You type <span class="tag">claude</span> in your terminal.
+A <strong>Node.js process</strong> launches — this is the Claude Code CLI.</p>
+
+<p>Before it does anything else it reads two config files:</p>
+<ul>
+  <li><strong>~/.claude/settings.json</strong> — your global hook rules and permissions</li>
+  <li><strong>.claude/settings.json</strong> — your project-level overrides (if it exists)</li>
+</ul>
+<p>It also builds a list of every <strong>built-in tool</strong> it can offer to the model:
+Bash, Read, Write, Edit, Glob, Grep, WebFetch, and more.</p>
+
+<div class="callout">
+  <strong>Key insight:</strong> The CLI is just a Node process. It never runs code
+  "inside" Claude — it runs code on your machine and reports results back to the model.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="code-box">
+    <div class="code-box-header">
+      <span class="lang">terminal</span>
+      <div class="dot-row"><span style="background:#f85149"></span><span style="background:#f0c541"></span><span style="background:#3fb950"></span></div>
+    </div>
+    <pre><span class="c"># You type this:</span>
+$ <span class="g">claude</span>
+
+<span class="c"># CLI starts and reads configs:</span>
+<span class="t">reading</span>  <span class="s">~/.claude/settings.json</span>
+<span class="t">reading</span>  <span class="s">./.claude/settings.json</span>
+
+<span class="c"># Registers built-in tools:</span>
+<span class="t">tools</span> <span class="k">→</span>  Bash, Read, Write, Edit
+         Glob, Grep, WebFetch, WebSearch
+         TodoWrite, Task, ...
+
+<span class="g">✓ Claude Code ready</span>
+<span class="g">></span> <span class="pulse">▌</span></pre>
+  </div>
+  <div class="flow">
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">spawn Node.js process</span><span class="detail">claude binary</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">read ~/.claude/settings.json</span><span class="detail">global hooks + perms</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">read .claude/settings.json</span><span class="detail">project overrides</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">register built-in tools</span><span class="detail">Bash, Read, Write…</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">open REPL prompt</span><span class="detail">awaiting user input</span></div>
+  </div>
+</div>`
+},
+
+/* ─── 2: /init ──────────────────────────────────────────────────────────── */
+{
+  title: "/init — Scaffolding Your Project",
+  body: `
+<p>You type <span class="tag">/init</span> at the Claude prompt.
+This is a <strong>slash command</strong> — handled entirely by the CLI,
+never sent to the model.</p>
+<p>It creates two things:</p>
+<ul>
+  <li><span class="tag">.claude/</span> — directory for hooks and settings</li>
+  <li><span class="tag">CLAUDE.md</span> — a skeleton memory file at the project root</li>
+</ul>
+<p>The skeleton CLAUDE.md is nearly empty. You will fill it with project
+context so Claude "remembers" your stack across sessions.</p>
+<div class="callout">
+  <strong>Nothing is sent to the API.</strong> /init is pure local filesystem work.
+  No tokens consumed, no network call.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="code-box">
+    <div class="code-box-header">
+      <span class="lang">filesystem after /init</span>
+      <div class="dot-row"><span style="background:#f85149"></span><span style="background:#f0c541"></span><span style="background:#3fb950"></span></div>
+    </div>
+    <pre>your-project/
+<span class="g">├── CLAUDE.md</span>          <span class="c">&lt;-- created by /init</span>
+<span class="g">└── .claude/</span>           <span class="c">&lt;-- created by /init</span>
+    ├── settings.json  <span class="c">&lt;-- you create this</span>
+    └── hooks/         <span class="c">&lt;-- you create this</span></pre>
+  </div>
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">CLAUDE.md — skeleton</span></div>
+    <pre><span class="c"># Project Name</span>
+
+<span class="c">## Overview</span>
+<span class="muted">(describe your project here)</span>
+
+<span class="c">## Stack</span>
+<span class="muted">(list technologies)</span>
+
+<span class="c">## Rules</span>
+<span class="muted">(coding conventions)</span></pre>
+  </div>
+  <div class="flow">
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">/init intercepted by CLI</span><span class="detail">never sent to API</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">mkdir .claude/</span><span class="detail">fs.mkdirSync</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">write CLAUDE.md skeleton</span><span class="detail">fs.writeFileSync</span></div>
+    <div class="flow-row"><span class="arrow">○</span><span class="label">0 API tokens consumed</span><span class="detail">100% local</span></div>
+  </div>
+</div>`
+},
+
+/* ─── 3: CLAUDE.md resolution ───────────────────────────────────────────── */
+{
+  title: "CLAUDE.md Resolution Chain",
+  body: `
+<p>Every time a Claude session starts, the CLI <strong>walks the directory tree</strong>
+upward from your working directory, collecting all CLAUDE.md files it finds.</p>
+<p>Files found are merged in order — lower (more specific) files take precedence:</p>
+<ul>
+  <li><span class="tag">~/.claude/CLAUDE.md</span> — global rules for all projects</li>
+  <li><span class="tag">/projects/CLAUDE.md</span> — rules for all projects in this folder</li>
+  <li><span class="tag">/projects/myapp/CLAUDE.md</span> — your project's rules (most specific)</li>
+  <li><span class="tag">/projects/myapp/src/CLAUDE.md</span> — subdirectory override (rarest)</li>
+</ul>
+<div class="callout">
+  <strong>All matched files are concatenated</strong> and prepended to the system prompt.
+  There is no "override" — all content is included. More specific files just appear later
+  in the concatenation, which means they read "last" to the model.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="flow">
+    <div class="flow-row"><span class="arrow">1</span><span class="label">~/.claude/CLAUDE.md</span><span class="detail">global — always loaded</span></div>
+    <div class="flow-row" style="margin-left:1rem"><span class="arrow">↓</span><span class="label">merge ↓</span></div>
+    <div class="flow-row"><span class="arrow">2</span><span class="label">/home/user/projects/CLAUDE.md</span><span class="detail">if exists</span></div>
+    <div class="flow-row" style="margin-left:1rem"><span class="arrow">↓</span><span class="label">merge ↓</span></div>
+    <div class="flow-row hi"><span class="arrow">3</span><span class="label">/home/user/projects/myapp/CLAUDE.md</span><span class="detail">your project</span></div>
+    <div class="flow-row" style="margin-left:1rem"><span class="arrow">↓</span><span class="label">merge ↓</span></div>
+    <div class="flow-row"><span class="arrow">4</span><span class="label">/…/myapp/src/CLAUDE.md</span><span class="detail">subdirectory (optional)</span></div>
+  </div>
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">merged result → system prompt prefix</span></div>
+    <pre><span class="c">--- from ~/.claude/CLAUDE.md ---</span>
+<span class="t">Always write tests before code.</span>
+<span class="t">Never commit .env files.</span>
+
+<span class="c">--- from ./CLAUDE.md ---</span>
+<span class="t"># TaskManager Project</span>
+<span class="t">Stack: Node 18, React 18, PostgreSQL 15</span>
+<span class="t">Users: admin/admin, lucida/lucida</span>
+<span class="t">Log all actions to logger.txt</span></pre>
+  </div>
+</div>`
+},
+
+/* ─── 4: system prompt assembly ─────────────────────────────────────────── */
+{
+  title: "System Prompt Assembly",
+  body: `
+<p>Before the first API call, the CLI assembles the <strong>system prompt</strong>
+from multiple sources, in this order:</p>
+<ul>
+  <li><strong>1. Built-in instructions</strong> — Claude Code's own rules (tool usage, safety, etc.)</li>
+  <li><strong>2. Tool definitions</strong> — JSON schema for every available tool</li>
+  <li><strong>3. Your CLAUDE.md content</strong> — concatenated chain from previous step</li>
+  <li><strong>4. Environment context</strong> — cwd, git branch, date/time</li>
+</ul>
+<p>This assembled text is passed as the <span class="tag">system</span> field
+in every API request. It never changes during a session (unless you use /compact).</p>
+<div class="callout">
+  A typical CLAUDE.md of 200 words ≈ <strong>250–300 tokens</strong>.
+  The tool schemas alone consume ≈ <strong>2,000–3,000 tokens</strong>.
+  Type <span class="tag">/status</span> in any Claude session to see exact usage.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="ctx-window">
+    <div class="ctx-header">System Prompt — assembled at session start</div>
+    <div class="ctx-body">
+      <div class="ctx-block ctx-system">
+        <div class="ctx-label">BUILT-IN INSTRUCTIONS</div>
+        <div class="ctx-content">You are Claude Code. Use tools to help the user…</div>
+        <div class="ctx-tokens">≈ 800 tokens</div>
+      </div>
+      <div class="ctx-block ctx-system">
+        <div class="ctx-label">TOOL SCHEMAS (JSON)</div>
+        <div class="ctx-content">{ "name": "Bash", "description": "…", "input_schema": {…} } …</div>
+        <div class="ctx-tokens">≈ 2,500 tokens</div>
+      </div>
+      <div class="ctx-block" style="background:#1a1200;border-left:3px solid var(--amber)">
+        <div class="ctx-label">YOUR CLAUDE.md</div>
+        <div class="ctx-content"># TaskManager. Stack: Node 18, React, PostgreSQL…</div>
+        <div class="ctx-tokens">≈ 280 tokens</div>
+      </div>
+      <div class="ctx-block ctx-system">
+        <div class="ctx-label">ENVIRONMENT</div>
+        <div class="ctx-content">cwd=/projects/taskmanager  branch=main  date=2026-05-04</div>
+        <div class="ctx-tokens">≈ 30 tokens</div>
+      </div>
+    </div>
+  </div>
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">API request structure</span></div>
+    <pre>{
+  <span class="t">"model"</span>: <span class="s">"claude-sonnet-4-5"</span>,
+  <span class="t">"system"</span>: <span class="s">"[all the above, ~3600 tokens]"</span>,
+  <span class="t">"messages"</span>: [ ... ],
+  <span class="t">"tools"</span>: [ ... ]
+}</pre>
+  </div>
+</div>`
+},
+
+/* ─── 5: first user turn → API call ─────────────────────────────────────── */
+{
+  title: "User Turn → JSON POST to Anthropic",
+  body: `
+<p>You type your first message at the <span class="tag">&gt;</span> prompt.
+The CLI packages it into a <strong>JSON POST request</strong> and sends it to
+<span class="tag">https://api.anthropic.com/v1/messages</span>.</p>
+<p>The request contains:</p>
+<ul>
+  <li>The assembled <strong>system prompt</strong></li>
+  <li>A <strong>messages array</strong> with your message as the first entry</li>
+  <li>The <strong>tool definitions</strong> array</li>
+  <li>Your <strong>API key</strong> in the <code>x-api-key</code> header</li>
+</ul>
+<div class="callout">
+  <strong>No streaming on the first turn by default.</strong> The CLI waits for
+  the full response, then decides what to do with it — render text, or invoke a tool.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">HTTP POST</span></div>
+    <pre><span class="k">POST</span> https://api.anthropic.com/v1/messages
+<span class="t">x-api-key:</span>          <span class="s">sk-ant-…</span>
+<span class="t">anthropic-version:</span>  <span class="s">2023-06-01</span>
+<span class="t">content-type:</span>       <span class="s">application/json</span>
+
+{
+  <span class="t">"model"</span>:      <span class="s">"claude-sonnet-4-5"</span>,
+  <span class="t">"max_tokens"</span>: <span class="n">8096</span>,
+  <span class="t">"system"</span>:     <span class="s">"[assembled system prompt]"</span>,
+  <span class="t">"tools"</span>: [
+    { <span class="t">"name"</span>: <span class="s">"Bash"</span>, <span class="t">"input_schema"</span>: {<span class="c">…</span>} },
+    { <span class="t">"name"</span>: <span class="s">"Read"</span>, <span class="t">"input_schema"</span>: {<span class="c">…</span>} },
+    <span class="c">// … all registered tools</span>
+  ],
+  <span class="t">"messages"</span>: [
+    {
+      <span class="t">"role"</span>:    <span class="s">"user"</span>,
+      <span class="t">"content"</span>: <span class="s">"Create schema.sql for a tasks table"</span>
+    }
+  ]
+}</pre>
+  </div>
+  <div class="flow">
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">user presses Enter</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">CLI builds JSON payload</span><span class="detail">~4k tokens</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">HTTPS POST → api.anthropic.com</span></div>
+    <div class="flow-row"><span class="arrow">⏳</span><span class="label">waiting for response…</span><span class="detail">~1–3 seconds</span></div>
+  </div>
+</div>`
+},
+
+/* ─── 6: context window ──────────────────────────────────────────────────── */
+{
+  title: "The Context Window Fills Up",
+  body: `
+<p>Every round trip — user message, tool call, tool result, assistant reply —
+adds more <strong>messages</strong> to the array that the CLI sends on the next request.</p>
+<p>The context window is a <strong>sliding ledger</strong>.
+The full history is resent to the API on every turn.
+Nothing is remembered server-side between calls.</p>
+<ul>
+  <li><strong>System</strong> — fixed, never changes (your CLAUDE.md etc.)</li>
+  <li><strong>User</strong> — your prompts</li>
+  <li><strong>Assistant</strong> — Claude's replies and tool_use blocks</li>
+  <li><strong>Tool</strong> — results from tool execution on your machine</li>
+</ul>
+<div class="callout">
+  <strong>When the window fills up</strong>, use <span class="tag">/compact</span>.
+  Claude summarises the history and replaces it with a condensed version,
+  freeing space while preserving project context.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="ctx-window">
+    <div class="ctx-header">messages[ ] — grows with every round trip</div>
+    <div class="ctx-body">
+      <div class="ctx-block ctx-system">
+        <div class="ctx-label">SYSTEM (fixed)</div>
+        <div class="ctx-content">CLAUDE.md + tool schemas + built-ins</div>
+        <div class="ctx-tokens">3,600 tokens — never changes</div>
+      </div>
+      <div class="ctx-block ctx-user">
+        <div class="ctx-label">USER — turn 1</div>
+        <div class="ctx-content">"Create schema.sql for a tasks table"</div>
+        <div class="ctx-tokens">12 tokens</div>
+      </div>
+      <div class="ctx-block ctx-asst">
+        <div class="ctx-label">ASSISTANT — tool_use</div>
+        <div class="ctx-content">{ "name": "Write", "input": { "file_path": "schema.sql", … } }</div>
+        <div class="ctx-tokens">48 tokens</div>
+      </div>
+      <div class="ctx-block ctx-tool">
+        <div class="ctx-label">TOOL RESULT — Write</div>
+        <div class="ctx-content">File written successfully at schema.sql</div>
+        <div class="ctx-tokens">9 tokens</div>
+      </div>
+      <div class="ctx-block ctx-asst">
+        <div class="ctx-label">ASSISTANT — text</div>
+        <div class="ctx-content">"Done. schema.sql creates the tasks table with…"</div>
+        <div class="ctx-tokens">62 tokens</div>
+      </div>
+      <div class="ctx-block ctx-user">
+        <div class="ctx-label">USER — turn 2</div>
+        <div class="ctx-content">"Now create the backend"</div>
+        <div class="ctx-tokens">6 tokens</div>
+      </div>
+      <div class="ctx-bar"><div class="ctx-fill" style="width:22%"></div></div>
+      <div class="ctx-stats"><span>Used: ~3,737 tokens</span><span>Limit: 200,000 tokens</span></div>
+    </div>
+  </div>
+</div>`
+},
+
+/* ─── 7: skill injection ─────────────────────────────────────────────────── */
+{
+  title: "Skill Injection — How Skills Enter the Model",
+  body: `
+<p>Skills are <strong>plain Markdown files</strong> stored in a plugins directory.
+They contain instructions that get <strong>injected into the system prompt</strong>
+at the moment they are invoked.</p>
+<p>When the CLI detects a skill invocation (via the Skill tool), it:</p>
+<ul>
+  <li>Reads the skill file from disk</li>
+  <li>Appends its full content to the next API call's system prompt</li>
+  <li>Claude now "knows" the skill's instructions as if they were always there</li>
+</ul>
+<div class="callout">
+  <strong>Skills are just text injection.</strong> There is no special model fine-tuning.
+  Invoking a skill is identical to pasting its Markdown into your CLAUDE.md —
+  the CLI just automates the copy-paste. This is why skills can be written by
+  anyone without retraining the model.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">skill file on disk</span></div>
+    <pre><span class="c"># ~/.claude/plugins/skills/tdd.md</span>
+
+<span class="t">---</span>
+<span class="t">name:</span> <span class="s">test-driven-development</span>
+<span class="t">trigger:</span> <span class="s">when implementing any feature</span>
+<span class="t">---</span>
+
+<span class="k">## Rule</span>
+Always write the failing test first.
+Never write implementation before a test exists.
+Run the test to confirm it fails before implementing.
+</pre>
+  </div>
+  <div class="flow">
+    <div class="flow-row"><span class="arrow">1</span><span class="label">user invokes Skill tool</span><span class="detail">Skill("tdd")</span></div>
+    <div class="flow-row hi"><span class="arrow">2</span><span class="label">CLI reads skill file from disk</span><span class="detail">fs.readFileSync</span></div>
+    <div class="flow-row hi"><span class="arrow">3</span><span class="label">appends skill content to system</span><span class="detail">string concat</span></div>
+    <div class="flow-row hi"><span class="arrow">4</span><span class="label">next API call includes skill text</span><span class="detail">extra ~300 tokens</span></div>
+    <div class="flow-row"><span class="arrow">5</span><span class="label">model follows skill instructions</span><span class="detail">pure conditioning</span></div>
+  </div>
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">resulting system prompt (partial)</span></div>
+    <pre><span class="c">… CLAUDE.md content …</span>
+
+<span class="g">&lt;!-- SKILL: test-driven-development --&gt;</span>
+<span class="t">Always write the failing test first.</span>
+<span class="t">Never write implementation before a test exists.</span>
+<span class="g">&lt;!-- END SKILL --&gt;</span></pre>
+  </div>
+</div>`
+},
+
+/* ─── 8: LLM returns tool_use ────────────────────────────────────────────── */
+{
+  title: "The LLM Returns a tool_use Block",
+  body: `
+<p>The Anthropic API responds with a JSON object.
+When Claude wants to call a tool, it returns a <strong>tool_use</strong> content block
+instead of (or in addition to) plain text.</p>
+<p>The <span class="tag">tool_use</span> block contains:</p>
+<ul>
+  <li><strong>id</strong> — unique identifier for this call (used to match the result)</li>
+  <li><strong>name</strong> — the tool to invoke (must match a registered tool name)</li>
+  <li><strong>input</strong> — a JSON object with the tool's parameters</li>
+</ul>
+<p>The CLI receives this JSON. It does <strong>not</strong> run the tool yet —
+it first fires any matching <span class="tag">PreToolUse</span> hooks.</p>
+<div class="callout">
+  <strong>The model never runs code directly.</strong> It can only return structured JSON
+  describing what it wants done. Your machine runs the code and reports back.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">API response — tool_use</span></div>
+    <pre>{
+  <span class="t">"id"</span>:           <span class="s">"msg_01XYZabc"</span>,
+  <span class="t">"type"</span>:         <span class="s">"message"</span>,
+  <span class="t">"role"</span>:         <span class="s">"assistant"</span>,
+  <span class="t">"stop_reason"</span>:  <span class="s">"tool_use"</span>,
+  <span class="t">"content"</span>: [
+    {
+      <span class="t">"type"</span>:  <span class="s">"text"</span>,
+      <span class="t">"text"</span>:  <span class="s">"I'll create the schema file now."</span>
+    },
+    {
+      <span class="t">"type"</span>:  <span class="s">"tool_use"</span>,
+      <span class="t">"id"</span>:    <span class="s">"toolu_01ABCdef"</span>,
+      <span class="t">"name"</span>:  <span class="s">"Write"</span>,
+      <span class="t">"input"</span>: {
+        <span class="t">"file_path"</span>: <span class="s">"taskmanager/schema.sql"</span>,
+        <span class="t">"content"</span>:   <span class="s">"CREATE TABLE IF NOT EXISTS tasks …"</span>
+      }
+    }
+  ]
+}</pre>
+  </div>
+  <div class="flow">
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">CLI receives response JSON</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">parses content array</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">finds tool_use block</span><span class="detail">name=Write</span></div>
+    <div class="flow-row"><span class="arrow">⏸</span><span class="label">fires PreToolUse hooks</span><span class="detail">before running</span></div>
+    <div class="flow-row"><span class="arrow">○</span><span class="label">then executes the tool</span><span class="detail">next slide →</span></div>
+  </div>
+</div>`
+},
+
+/* ─── 9: tool dispatch ───────────────────────────────────────────────────── */
+{
+  title: "Tool Dispatch — CLI to OS",
+  body: `
+<p>After PreToolUse hooks pass (exit 0), the CLI <strong>dispatches the tool</strong>.
+Each built-in tool maps to a specific OS operation:</p>
+<ul>
+  <li><span class="tag">Bash</span> → <code>child_process.spawn(command, {shell:true})</code></li>
+  <li><span class="tag">Read</span> → <code>fs.readFile(path)</code></li>
+  <li><span class="tag">Write</span> → <code>fs.writeFile(path, content)</code></li>
+  <li><span class="tag">Edit</span> → read + string replace + write</li>
+  <li><span class="tag">Glob</span> → <code>fast-glob(pattern)</code></li>
+  <li><span class="tag">WebFetch</span> → <code>fetch(url)</code></li>
+</ul>
+<p>The tool runs, produces output (stdout, file content, match list, etc.),
+and the CLI packages the result into a <strong>tool_result</strong> message
+to send back on the next API call.</p>
+<div class="callout">
+  <strong>Permissions</strong> in <span class="tag">settings.json</span> can restrict
+  what the Bash tool is allowed to run. Denied commands return an error without executing.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">CLI tool dispatch (simplified Node.js)</span></div>
+    <pre><span class="k">async function</span> <span class="t">dispatchTool</span>(toolUse) {
+  <span class="k">const</span> { name, input, id } = toolUse;
+
+  <span class="c">// 1. Fire PreToolUse hooks</span>
+  <span class="k">const</span> hookResult = <span class="k">await</span> runHooks(<span class="s">'PreToolUse'</span>, toolUse);
+  <span class="k">if</span> (hookResult.exitCode === <span class="n">2</span>) {
+    <span class="k">return</span> { id, error: <span class="s">'Blocked by hook'</span> };
+  }
+
+  <span class="c">// 2. Execute the tool</span>
+  <span class="k">let</span> output;
+  <span class="k">if</span>      (name === <span class="s">'Bash'</span>)  output = <span class="k">await</span> runBash(input.command);
+  <span class="k">else if</span> (name === <span class="s">'Read'</span>)  output = <span class="k">await</span> fs.readFile(input.file_path);
+  <span class="k">else if</span> (name === <span class="s">'Write'</span>) output = <span class="k">await</span> fs.writeFile(input.file_path, input.content);
+  <span class="c">// … etc</span>
+
+  <span class="c">// 3. Fire PostToolUse hooks</span>
+  <span class="k">await</span> runHooks(<span class="s">'PostToolUse'</span>, { ...toolUse, output });
+
+  <span class="k">return</span> { id, content: output };
+}</pre>
+  </div>
+  <div class="flow">
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">match name → handler function</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">call OS primitive</span><span class="detail">spawn / readFile / writeFile</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">capture output / error</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">fire PostToolUse hooks</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">return tool_result to CLI</span></div>
+  </div>
+</div>`
+},
+
+/* ─── 10: tool not found ─────────────────────────────────────────────────── */
+{
+  title: "What If a Tool Is Not Found?",
+  body: `
+<p>Claude can only call tools that were declared in the <span class="tag">tools</span> array
+of the API request. If it hallucinates a tool name that does not exist,
+the API rejects the call.</p>
+<p>More commonly: the <strong>Bash tool works but the command fails</strong>.
+For example, Claude calls <span class="tag">npm</span> but Node is not installed.</p>
+<ul>
+  <li>The tool returns <strong>non-zero exit code + stderr</strong></li>
+  <li>The CLI packages this as a <span class="tag">tool_result</span> with <code>is_error: true</code></li>
+  <li>Claude reads the error and attempts to recover — retries, alternative commands, or asks you</li>
+</ul>
+<div class="callout">
+  <strong>Claude never silently ignores errors.</strong> Every tool result — success
+  or failure — goes back into the context window. Claude can see exactly what went wrong
+  and respond intelligently.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">Bash tool — command not found</span></div>
+    <pre><span class="c">// Claude asked to run:</span>
+<span class="t">input.command</span> = <span class="s">"python3 schema_gen.py"</span>
+
+<span class="c">// OS returns:</span>
+<span class="e">exit code: 127</span>
+<span class="e">stderr: bash: python3: command not found</span>
+
+<span class="c">// CLI sends back:</span>
+{
+  <span class="t">"type"</span>:     <span class="s">"tool_result"</span>,
+  <span class="t">"tool_use_id"</span>: <span class="s">"toolu_01ABCdef"</span>,
+  <span class="t">"is_error"</span>: <span class="k">true</span>,
+  <span class="t">"content"</span>:  <span class="e">"bash: python3: command not found"</span>
+}</pre>
+  </div>
+  <div class="flow">
+    <div class="flow-row"><span class="arrow">1</span><span class="label">OS returns non-zero exit code</span><span class="detail">e.g. 127</span></div>
+    <div class="flow-row hi"><span class="arrow">2</span><span class="label">CLI wraps as tool_result is_error=true</span></div>
+    <div class="flow-row hi"><span class="arrow">3</span><span class="label">sent to API in next request</span></div>
+    <div class="flow-row"><span class="arrow">4</span><span class="label">Claude reads error, adapts strategy</span></div>
+    <div class="flow-row"><span class="arrow">5</span><span class="label">may retry with different command</span><span class="detail">e.g. use node instead</span></div>
+  </div>
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">Claude's recovery — next turn</span></div>
+    <pre><span class="c">// Claude responds:</span>
+<span class="s">"python3 isn't available. Let me use Node instead."</span>
+
+<span class="c">// New tool_use:</span>
+{ <span class="t">"name"</span>: <span class="s">"Bash"</span>, <span class="t">"input"</span>: { <span class="t">"command"</span>: <span class="s">"node schema_gen.js"</span> } }</pre>
+  </div>
+</div>`
+},
+
+/* ─── 11: hooks ──────────────────────────────────────────────────────────── */
+{
+  title: "Hook Execution — Your Shell Intercepts Every Tool",
+  body: `
+<p>Hooks are <strong>shell commands you register in settings.json</strong>.
+The CLI fires them at precise points in the tool lifecycle.
+Your hook script receives the full event as <strong>JSON on stdin</strong>.</p>
+<p>Four hook events:</p>
+<ul>
+  <li><span class="tag">PreToolUse</span> — before the tool runs; exit 2 to block it</li>
+  <li><span class="tag">PostToolUse</span> — after the tool runs; gets the result too</li>
+  <li><span class="tag">Stop</span> — when Claude ends a response turn</li>
+  <li><span class="tag">Notification</span> — on important events (long waits, etc.)</li>
+</ul>
+<p>The <span class="tag">matcher</span> field is a regex matched against the tool name.
+Empty string <span class="tag">""</span> matches all tools.</p>
+<div class="callout">
+  <strong>Exit code 2 = BLOCK.</strong> Your hook can deny any tool call by exiting 2.
+  The CLI reports a block error to Claude, who must try a different approach.
+  This is how you enforce safety policies without modifying Claude's code.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">.claude/settings.json</span></div>
+    <pre>{
+  <span class="t">"hooks"</span>: {
+    <span class="t">"PreToolUse"</span>: [
+      {
+        <span class="t">"matcher"</span>: <span class="s">""</span>,
+        <span class="t">"hooks"</span>: [{
+          <span class="t">"type"</span>:    <span class="s">"command"</span>,
+          <span class="t">"command"</span>: <span class="s">"bash .claude/hooks/log-tools.sh"</span>
+        }]
+      }
+    ]
+  }
+}</pre>
+  </div>
+  <div class="code-box">
+    <div class="code-box-header"><span class="lang">.claude/hooks/log-tools.sh — stdin is JSON</span></div>
+    <pre><span class="c">#!/usr/bin/env bash</span>
+<span class="c"># stdin contains:</span>
+<span class="c"># { "tool_name":"Bash", "tool_input":{"command":"npm i"} }</span>
+
+python3 - <span class="s">&lt;&lt;'EOF'</span>
+<span class="k">import</span> sys, json, datetime
+event = json.load(sys.stdin)
+tool  = event.get(<span class="s">"tool_name"</span>, <span class="s">"unknown"</span>)
+ts    = datetime.datetime.now().strftime(<span class="s">"%H:%M:%S"</span>)
+<span class="k">with</span> open(<span class="s">".claude/tool-use-log.txt"</span>, <span class="s">"a"</span>) <span class="k">as</span> f:
+    f.write(<span class="k">f</span><span class="s">"[{ts}] TOOL={tool}\n"</span>)
+<span class="s">EOF</span>
+<span class="c"># exit 0 = allow  |  exit 2 = block</span></pre>
+  </div>
+  <div class="flow">
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">CLI pipes event JSON to hook stdin</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">hook script runs as subprocess</span></div>
+    <div class="flow-row hi"><span class="arrow">►</span><span class="label">exit 0 → CLI continues</span><span class="detail">tool runs</span></div>
+    <div class="flow-row"><span class="arrow">►</span><span class="label">exit 2 → CLI blocks tool</span><span class="detail">reports error to Claude</span></div>
+  </div>
+</div>`
+},
+
+/* ─── 12: round trip complete ────────────────────────────────────────────── */
+{
+  title: "Round Trip Complete — Context Grows, Loop Continues",
+  body: `
+<p>The tool result is packaged and sent back to the API as a
+<span class="tag">tool_result</span> message.
+The model reads it and either:</p>
+<ul>
+  <li>Calls another tool (another round trip begins)</li>
+  <li>Returns a plain text response (turn ends)</li>
+  <li>Asks you a clarifying question (waits for input)</li>
+</ul>
+<p>Each round trip grows the <strong>messages array</strong>.
+By the time a 10-file project is scaffolded, the array may have
+50–100 messages and 15,000–30,000 tokens.</p>
+<div class="callout">
+  <strong>This loop — user → API → tool → API → tool → … → text</strong>
+  is the entire architecture of Claude Code. CLAUDE.md, hooks, skills,
+  and permissions are all just ways to shape what happens inside this loop.
+</div>`,
+  viz: `
+<div class="viz">
+  <div class="flow">
+    <div class="flow-row hi"><span class="arrow">1</span><span class="label">User types prompt</span></div>
+    <div class="flow-row hi"><span class="arrow">2</span><span class="label">CLI builds JSON payload</span><span class="detail">system + messages + tools</span></div>
+    <div class="flow-row hi"><span class="arrow">3</span><span class="label">POST → api.anthropic.com</span></div>
+    <div class="flow-row hi"><span class="arrow">4</span><span class="label">API returns tool_use or text</span></div>
+    <div class="flow-row hi"><span class="arrow">5</span><span class="label">PreToolUse hook fires</span><span class="detail">your log-tools.sh runs</span></div>
+    <div class="flow-row hi"><span class="arrow">6</span><span class="label">CLI executes OS primitive</span><span class="detail">Bash / Read / Write …</span></div>
+    <div class="flow-row hi"><span class="arrow">7</span><span class="label">PostToolUse hook fires</span></div>
+    <div class="flow-row hi"><span class="arrow">8</span><span class="label">tool_result appended to messages</span></div>
+    <div class="flow-row hi"><span class="arrow">9</span><span class="label">loop: back to step 3 if more tools</span></div>
+    <div class="flow-row"><span class="arrow">✓</span><span class="label">text response → displayed to user</span><span class="detail">turn complete</span></div>
+  </div>
+  <div class="ctx-window">
+    <div class="ctx-header">Final context window after one feature built</div>
+    <div class="ctx-body">
+      <div class="ctx-block ctx-system"><div class="ctx-label">SYSTEM</div><div class="ctx-content">CLAUDE.md + tools + built-ins</div><div class="ctx-tokens">3,600 tok</div></div>
+      <div class="ctx-block ctx-user"><div class="ctx-label">USER ×4</div><div class="ctx-content">4 prompts across the session</div><div class="ctx-tokens">120 tok</div></div>
+      <div class="ctx-block ctx-asst"><div class="ctx-label">ASSISTANT ×12</div><div class="ctx-content">text + 11 tool_use blocks</div><div class="ctx-tokens">4,200 tok</div></div>
+      <div class="ctx-block ctx-tool"><div class="ctx-label">TOOL RESULTS ×11</div><div class="ctx-content">file contents, bash output, errors</div><div class="ctx-tokens">8,100 tok</div></div>
+      <div class="ctx-bar"><div class="ctx-fill" style="width:8%"></div></div>
+      <div class="ctx-stats"><span>Used: ~16,020 tokens</span><span>Limit: 200,000 tokens</span></div>
+    </div>
+  </div>
+</div>`
+}
+
+]; // end STEPS
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   RENDERER
+═══════════════════════════════════════════════════════════════════════════ */
+let current = 0;
+const visited = new Set();
+
+function render(idx) {
+  const step = STEPS[idx];
+  visited.add(idx);
+
+  // Header
+  document.getElementById('hdr-step').textContent  = `Step ${idx + 1} of ${STEPS.length}`;
+  document.getElementById('hdr-title').innerHTML   = step.title;
+  document.getElementById('footer-label').textContent =
+    idx < STEPS.length - 1 ? `Next: ${STEPS[idx+1].title.replace(/<[^>]+>/g,'')}` : 'Workshop complete';
+
+  // Left
+  const left = document.getElementById('left-panel');
+  left.innerHTML = `
+    <div class="step-number fade-in">Step ${idx + 1} / ${STEPS.length}</div>
+    <div class="step-title fade-in">${step.title}</div>
+    <div class="step-body fade-in">${step.body}</div>`;
+
+  // Right
+  const right = document.getElementById('right-panel');
+  right.innerHTML = `<div class="fade-in">${step.viz}</div>`;
+
+  // Dots
+  const dotsEl = document.getElementById('step-dots');
+  dotsEl.innerHTML = STEPS.map((_, i) => {
+    let cls = 'dot';
+    if (i === idx)         cls += ' active';
+    else if (visited.has(i)) cls += ' visited';
+    return `<div class="${cls}" onclick="go(${i})" title="Step ${i+1}"></div>`;
+  }).join('');
+
+  // Buttons
+  document.getElementById('btn-prev').disabled = idx === 0;
+  document.getElementById('btn-next').textContent =
+    idx === STEPS.length - 1 ? 'Restart' : 'Next →';
+
+  // Scroll panels to top
+  left.scrollTop = 0;
+  right.scrollTop = 0;
+}
+
+function go(idx) {
+  current = (idx + STEPS.length) % STEPS.length;
+  render(current);
+}
+
+document.getElementById('btn-next').addEventListener('click', () => {
+  go(current === STEPS.length - 1 ? 0 : current + 1);
+});
+document.getElementById('btn-prev').addEventListener('click', () => {
+  go(current - 1);
+});
+
+// Keyboard navigation
+document.addEventListener('keydown', e => {
+  if (e.key === 'ArrowRight' || e.key === 'Enter') go(current + 1);
+  if (e.key === 'ArrowLeft')                        go(current - 1);
+});
+
+// Initial render
+render(0);
+</script>
+</body>
+</html>
